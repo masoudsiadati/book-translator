@@ -1,5 +1,6 @@
 """Series policy persistence and the governed explicit-user edit."""
 
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -40,13 +41,35 @@ def empty_policy(
     )
 
 
+@lru_cache(maxsize=4)
+def _parse_policy_bytes(payload: bytes) -> SeriesTerminologyPolicy:
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+    return SeriesTerminologyPolicy.model_validate(
+        yaml.load(payload.decode("utf-8"), Loader=loader)
+    )
+
+
+def load_policy_bytes(
+    payload: bytes, *, path: Path
+) -> SeriesTerminologyPolicy:
+    try:
+        return _parse_policy_bytes(payload).model_copy(deep=True)
+    except (UnicodeError, yaml.YAMLError, ValidationError) as exc:
+        raise SeriesTerminologyError(
+            f"invalid series terminology policy at {path}: {exc}"
+        ) from exc
+
+
 def load_policy(path: Path) -> SeriesTerminologyPolicy:
     try:
-        return SeriesTerminologyPolicy.model_validate(
-            yaml.safe_load(path.read_text(encoding="utf-8"))
-        )
-    except (OSError, yaml.YAMLError, ValidationError) as exc:
-        raise SeriesTerminologyError(f"invalid series terminology policy at {path}: {exc}") from exc
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise SeriesTerminologyError(
+            f"invalid series terminology policy at {path}: {exc}"
+        ) from exc
+
+    return load_policy_bytes(payload, path=path)
 
 
 def serialized_policy(policy: SeriesTerminologyPolicy) -> str:

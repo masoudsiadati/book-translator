@@ -61,6 +61,8 @@ def _pattern(term: str) -> re.Pattern[str]:
 
 def count_occurrences(term: str, text: str) -> int:
     """Byte-exact whole-word counting, the same boundary rule the QA validator uses."""
+    if term not in text:
+        return 0
     return len(_pattern(term).findall(text))
 
 

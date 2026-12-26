@@ -355,7 +355,7 @@ def _series_inputs(
     if manifest.series_terminology is None or manifest.reference_context is None:
         return None
     from book_translator.models import ReferenceContextIndex
-    from book_translator.series_terminology.policy import SeriesTerminologyError, load_policy
+    from book_translator.series_terminology.policy import SeriesTerminologyError, load_policy_bytes
 
     policy_bytes = _read_resource(manifest.series_terminology, project_root)
     index_bytes = _read_resource(manifest.reference_context, project_root)
@@ -381,12 +381,14 @@ def _series_inputs(
             f"reference package is invalid for job {job.job_id}: {exc}"
         ) from exc
     frozen_policy = manifest.series_terminology.frozen_file or manifest.series_terminology.file
-    try:
-        policy = load_policy(project_root / frozen_policy)
-    except SeriesTerminologyError as exc:
-        raise PromptPackageError(str(exc)) from exc
     if hashlib.sha256(policy_bytes).hexdigest() != manifest.series_terminology.sha256:
         raise PromptPackageError("frozen series terminology policy hash mismatch")
+    try:
+        policy = load_policy_bytes(
+            policy_bytes, path=project_root / frozen_policy
+        )
+    except SeriesTerminologyError as exc:
+        raise PromptPackageError(str(exc)) from exc
     return _SeriesInputs(
         policy=policy,
         package=package,
