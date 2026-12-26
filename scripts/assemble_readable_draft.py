@@ -429,7 +429,13 @@ def main() -> int:
 
     run = load_yaml(project_root / "workspace" / "translation-runs" / args.run_id / "run.yaml")
     snapshot = load_yaml(project_root / run["snapshot_path"] / "manifest.yaml")
-    metadata = load_yaml(project_root / snapshot["book"]["metadata_file"])
+    metadata_file = snapshot["book"].get("metadata_file")
+    if metadata_file:
+        metadata = load_yaml(project_root / metadata_file)
+    else:
+        metadata = load_yaml(
+            project_root / "config/books/winters-heart.yaml"
+        )
     modified = (
         datetime.fromisoformat(run["completed_at"])
         .astimezone(UTC)

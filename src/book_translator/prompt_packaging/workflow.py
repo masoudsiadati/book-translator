@@ -11,6 +11,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from copy import deepcopy
+from functools import lru_cache
+
 import yaml
 from pydantic import BaseModel, ValidationError
 
@@ -115,7 +118,7 @@ class ListedPromptPackage:
 
 def _load[ModelT: BaseModel](path: Path, model: type[ModelT]) -> ModelT:
     try:
-        return model.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return model.model_validate(_load_yaml_cached(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError, ValidationError) as exc:
         raise PromptPackageError(f"invalid prompt package artifact {path}: {exc}") from exc
 
@@ -357,7 +360,7 @@ def _series_inputs(
     policy_bytes = _read_resource(manifest.series_terminology, project_root)
     index_bytes = _read_resource(manifest.reference_context, project_root)
     try:
-        index = ReferenceContextIndex.model_validate(yaml.safe_load(index_bytes.decode("utf-8")))
+        index = ReferenceContextIndex.model_validate(_load_yaml_cached(index_bytes.decode("utf-8")))
     except (UnicodeError, yaml.YAMLError, ValidationError) as exc:
         raise PromptPackageError(f"frozen reference context index is invalid: {exc}") from exc
     entry = next((item for item in index.entries if item.chunk_id == job.chunk_id), None)
@@ -371,7 +374,7 @@ def _series_inputs(
         raise PromptPackageError(f"reference package is missing or stale for job {job.job_id}")
     try:
         package = ReferenceContextPackage.model_validate(
-            yaml.safe_load(package_path.read_text(encoding="utf-8"))
+            _load_yaml_cached(package_path.read_text(encoding="utf-8"))
         )
     except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
         raise PromptPackageError(
@@ -416,6 +419,21 @@ def _render_terminology_policy(
             exemptions=exemptions,
         )
     )
+
+
+
+@lru_cache(maxsize=16)
+def _parse_yaml_cached(payload):
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(payload, Loader=loader)
+
+
+def _load_yaml_cached(payload):
+    if isinstance(payload, (str, bytes)):
+        return deepcopy(_parse_yaml_cached(payload))
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(payload, Loader=loader)
 
 
 def _plan_item(
@@ -490,21 +508,21 @@ def _plan_item(
     try:
         prompt_template = prompt_bytes.decode("utf-8")
         validate_template(prompt_template)
-        glossary = yaml.safe_load(glossary_bytes.decode("utf-8"))
+        glossary = _load_yaml_cached(glossary_bytes.decode("utf-8"))
         terminology_registry = (
-            TerminologyRegistry.model_validate(yaml.safe_load(terminology_bytes.decode("utf-8")))
+            TerminologyRegistry.model_validate(_load_yaml_cached(terminology_bytes.decode("utf-8")))
             if terminology_bytes is not None
             else None
         )
         from book_translator.models import OpenQuestionRegistry, SourceAnomalyRegistry
 
         open_question_registry = (
-            OpenQuestionRegistry.model_validate(yaml.safe_load(question_bytes.decode("utf-8")))
+            OpenQuestionRegistry.model_validate(_load_yaml_cached(question_bytes.decode("utf-8")))
             if question_bytes is not None
             else None
         )
         source_anomaly_registry = (
-            SourceAnomalyRegistry.model_validate(yaml.safe_load(anomaly_bytes.decode("utf-8")))
+            SourceAnomalyRegistry.model_validate(_load_yaml_cached(anomaly_bytes.decode("utf-8")))
             if anomaly_bytes is not None
             else None
         )
@@ -514,7 +532,7 @@ def _plan_item(
                 raise PromptPackageError("occurrence exemptions require a frozen terminology")
             occurrence_exemptions = resolve_occurrence_exemptions(
                 TerminologyOccurrenceExemptionRegistry.model_validate(
-                    yaml.safe_load(exemption_bytes.decode("utf-8"))
+                    _load_yaml_cached(exemption_bytes.decode("utf-8"))
                 ),
                 registry=terminology_registry,
                 policy=series_inputs.policy if series_inputs is not None else None,

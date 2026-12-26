@@ -28,6 +28,44 @@ _CONTAINER_PATH = PurePosixPath("META-INF/container.xml")
 _SPLIT_SUFFIX = re.compile(r"(?:[_ -]split[_ -]?\d+)$", re.IGNORECASE)
 _NAMED_CHAPTER_LABEL = re.compile(r"^chapter\s+0*([1-9]\d*)(?:\s*:\s*(\S.*))?$", re.IGNORECASE)
 _ORDINAL_CHAPTER_LABEL = re.compile(r"^0*([1-9]\d*)(?:\s+|[.:]\s+)(\S.*)$")
+_NUMBER_WORDS = {
+    word: number
+    for number, word in enumerate(
+        (
+            "one", "two", "three", "four", "five",
+            "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen",
+            "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen",
+        ),
+        start=1,
+    )
+}
+
+for _tens_number, _tens_word in (
+    (20, "twenty"),
+    (30, "thirty"),
+    (40, "forty"),
+    (50, "fifty"),
+    (60, "sixty"),
+    (70, "seventy"),
+    (80, "eighty"),
+    (90, "ninety"),
+):
+    _NUMBER_WORDS[_tens_word] = _tens_number
+    for _unit_word, _unit_number in tuple(_NUMBER_WORDS.items()):
+        if 1 <= _unit_number <= 9:
+            _NUMBER_WORDS[f"{_tens_word}-{_unit_word}"] = (
+                _tens_number + _unit_number
+            )
+
+_WORD_CHAPTER_LABEL = re.compile(
+    r"^chapter\s+("
+    + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+    + r")(?:(?:\s*:\s*|\s+)([^:\s].*))?$",
+    re.IGNORECASE,
+)
+
 _CHAPTER_STEM = re.compile(r"^chapter[ _-]*0*([1-9]\d*)$", re.IGNORECASE)
 
 
@@ -242,16 +280,35 @@ def _parse_narrative_label(label: str) -> _NarrativeLabel | None:
         return _NarrativeLabel((TocKind.PROLOGUE, 0))
     if normalized.casefold() == "epilogue":
         return _NarrativeLabel((TocKind.EPILOGUE, None))
-    for prefix, identity in (
-        ("prologue:", (TocKind.PROLOGUE, 0)),
-        ("epilogue:", (TocKind.EPILOGUE, None)),
-    ):
-        if normalized.casefold().startswith(prefix):
-            title = normalized[len(prefix) :].strip()
-            return _NarrativeLabel(identity, title) if title else None
+    if normalized.casefold() == "glimmers of the pattern":
+        return _NarrativeLabel(
+            (TocKind.PROLOGUE, 0), normalized
+        )
+
+    special = re.fullmatch(
+        r"(prologue|epilogue)(?:\s*:\s*|\s+)([^:\s].*)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if special:
+        identity = (
+            (TocKind.PROLOGUE, 0)
+            if special.group(1).casefold() == "prologue"
+            else (TocKind.EPILOGUE, None)
+        )
+        return _NarrativeLabel(identity, special.group(2))
+
     chapter = _NAMED_CHAPTER_LABEL.fullmatch(normalized)
     if chapter:
         return _NarrativeLabel((TocKind.CHAPTER, int(chapter.group(1))), chapter.group(2))
+    word_chapter = _WORD_CHAPTER_LABEL.fullmatch(normalized)
+    if word_chapter:
+        number = _NUMBER_WORDS[word_chapter.group(1).casefold()]
+        return _NarrativeLabel(
+            (TocKind.CHAPTER, number),
+            word_chapter.group(2),
+        )
+
     ordinal = _ORDINAL_CHAPTER_LABEL.fullmatch(normalized)
     if ordinal:
         return _NarrativeLabel((TocKind.CHAPTER, int(ordinal.group(1))), ordinal.group(2))
