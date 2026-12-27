@@ -5828,6 +5828,40 @@ def audit_semantic_coverage_command(
     _render_semantic_report(plan, result)
 
 
+@app.command("run-nightly-semantic-gate")
+def run_nightly_semantic_gate_command(
+    run_id: Annotated[str, typer.Argument()],
+    max_jobs: Annotated[int, typer.Option("--max-jobs", min=1)] = 10,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """Run sequential codex-cli semantic checks from 22:00 to 05:00 Tehran time."""
+    from dataclasses import asdict
+
+    from book_translator.nightly_semantic_gate import run_nightly_semantic_gate
+    from book_translator.translation_queue.locking import QueueLockTimeout
+
+    try:
+        report = run_nightly_semantic_gate(
+            run_id, project_root=Path.cwd(), max_jobs=max_jobs, dry_run=dry_run
+        )
+    except QueueLockTimeout as exc:
+        error_console.print("Nightly coordinator or queue lock busy.")
+        raise typer.Exit(1) from exc
+    except ProviderExecutionError as exc:
+        error_console.print("codex-cli preflight failed.")
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError) as exc:
+        error_console.print(
+            f"Nightly semantic gate blocked ({type(exc).__name__}). "
+            "Check run evidence and book configuration."
+        )
+        raise typer.Exit(1) from exc
+    for name, value in asdict(report).items():
+        typer.echo(f"{name}: {value if value is not None else '-'}")
+    if report.stop_reason == "provider_failure":
+        raise typer.Exit(1)
+
+
 @app.command("run-semantic-gate")
 def run_semantic_gate_command(
     run_id_or_path: Annotated[str, typer.Argument()],

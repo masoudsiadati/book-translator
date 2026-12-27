@@ -5,6 +5,10 @@ the application; earlier milestone dates were not recorded and are not invented 
 
 ## [Unreleased]
 
+- Added `run-nightly-semantic-gate` for sequential, bounded Codex CLI checks in the Tehran
+  overnight window. Completed batches survive pauses and revised windows resume independent
+  judgement before they can pass.
+
 ### Added
 
 - **Provider-free EPUB ingestion (EPUB Import 1.0.0).** `import-epub [EPUB] --book BOOK` resolves

@@ -57,7 +57,7 @@ from book_translator.provider_execution.artifacts import (
     sha256_bytes,
 )
 from book_translator.release_assembly import ReleaseAssemblyError
-from book_translator.release_assembly.workflow import load_effective_acceptance
+from book_translator.release_assembly.workflow import EffectiveAcceptance, load_effective_acceptance
 from book_translator.semantic_gate.policy import PRODUCTION_GATE_V1, SemanticGatePolicy
 from book_translator.semantic_qa.displacement import (
     DISPLACEMENT_CLASSIFIER_VERSION,
@@ -168,6 +168,7 @@ class SemanticGateResult:
 
 @dataclass(slots=True)
 class _Tally:
+    checkpoint_batches: bool = False
     judge_calls: int = 0
     reviser_calls: int = 0
     second_looks: int = 0
@@ -194,6 +195,40 @@ def _frozen_terminology(
     if sha256_bytes(path.read_bytes()) != manifest.terminology.sha256:
         raise SemanticGateError("frozen terminology resource hash mismatch")
     return reference, manifest.terminology.sha256, load_registry(path)
+
+
+def _standing_acceptance(job: TranslationJob, project_root: Path) -> EffectiveAcceptance:
+    # Release assembly deliberately rejects a refused latest revision. For further
+    # gate work only, resolve the last adopted candidate or the mechanical base.
+    path = job.latest_semantic_revision_file
+    if path is None or job.latest_semantic_revision_sha256 is None:
+        return load_effective_acceptance(job, project_root=project_root)
+    _verified_text(project_root / path, job.latest_semantic_revision_sha256, "semantic revision")
+    latest = load_yaml(project_root / path, TranslationSemanticRevisionEvidence)
+    if latest.adopted:
+        return load_effective_acceptance(job, project_root=project_root)
+    previous = None
+    digest = None
+    for number in range(latest.revision_number - 1, 0, -1):
+        candidate = path.parent.parent / f"{number:03d}" / "revision.yaml"
+        revision = load_yaml(project_root / candidate, TranslationSemanticRevisionEvidence)
+        if revision.adopted:
+            previous = candidate
+            digest = sha256_bytes((project_root / candidate).read_bytes())
+            break
+    standing = job.model_copy(
+        update={
+            "latest_semantic_revision_file": previous,
+            "latest_semantic_revision_sha256": digest,
+        }
+    )
+    acceptance = load_effective_acceptance(standing, project_root=project_root)
+    if (
+        acceptance.translation_file != latest.superseded_translation_file
+        or acceptance.translation_sha256 != latest.superseded_translation_sha256
+    ):
+        raise SemanticGateError("refused revision does not match the standing translation")
+    return acceptance
 
 
 def plan_semantic_gate(
@@ -239,7 +274,7 @@ def plan_semantic_gate(
             skipped.append(f"{job.chunk_id}: already {job.semantic_status.value}")
             continue
         try:
-            acceptance = load_effective_acceptance(job, project_root=project_root)
+            acceptance = _standing_acceptance(job, project_root)
             source_text = _verified_text(
                 project_root / acceptance.source_file, acceptance.source_sha256, "frozen source"
             )
@@ -425,6 +460,8 @@ def _judge(
                 batch_size=batch_size,
             )
         except SemanticJudgeError as exc:
+            if tally.checkpoint_batches:
+                raise
             failures.append(f"{look} judge {','.join(batch.paragraph_ids)}: {exc.code}")
             continue
         if call.record.model_returned:
@@ -615,6 +652,8 @@ def _revise_window(
                 attempt=attempt,
             )
         except SemanticReviserError as exc:
+            if tally.checkpoint_batches:
+                raise
             refusals.append(f"reviser:{exc.code}")
             call = None
         if call is not None:
@@ -685,8 +724,8 @@ def _revise_window(
         chunk_id=item.job.chunk_id,
         revision_number=number,
         kind=candidate.kind if candidate is not None else SemanticRevisionKind.PROVIDER_REVISION,
-        provider_contacted=candidate is not None
-        and candidate.kind is SemanticRevisionKind.PROVIDER_REVISION,
+        provider_contacted=candidate is None
+        or candidate.kind is SemanticRevisionKind.PROVIDER_REVISION,
         window=window,
         triggering_findings=[f for index in indexes for f in findings.get(index, ())],
         superseded_translation_file=standing_file,
@@ -738,7 +777,142 @@ def _load_history(
         judgements.append(load_yaml(path, SemanticQAEvidence))
     for path in sorted((base / "semantic-revision").glob("*/revision.yaml")):
         revisions.append(load_yaml(path, TranslationSemanticRevisionEvidence))
+    judgements.sort(key=lambda item: item.evaluation_number)
+    revisions.sort(key=lambda item: item.revision_number)
     return judgements, revisions
+
+
+def _current_outcomes(
+    judgements: list[SemanticQAEvidence], revisions: list[TranslationSemanticRevisionEvidence]
+) -> dict[int, SemanticParagraphOutcome]:
+    current: dict[int, SemanticParagraphOutcome] = {}
+    # An adopted window invalidates every earlier verdict in it, even if the
+    # scheduler stopped before the first independent re-judge.
+    invalid_through: dict[int, int] = {}
+    for revision in revisions:
+        if revision.adopted and revision.superseded_semantic_file is not None:
+            number = int(revision.superseded_semantic_file.parent.name)
+            for index in revision.window.indexes:
+                invalid_through[index] = number
+    for evidence in judgements:
+        for outcome in evidence.outcomes:
+            if evidence.evaluation_number > invalid_through.get(outcome.paragraph_index, 0):
+                current[outcome.paragraph_index] = outcome
+    return current
+
+
+def validate_gate_history(plan: SemanticGatePlan, job: TranslationJob) -> None:
+    """Fail closed on detached evidence, stale pointers and incomplete terminal coverage."""
+    judgements, revisions = _load_history(plan, job.chunk_id)
+    base = plan.run_path / "jobs" / job.chunk_id
+    # Refused operator revisions exist on disk but do not move the job pointer.
+    tracked = [r for r in revisions if r.defect_origin == "judge" or r.adopted]
+    for count, actual, number, pointer, digest, directory, filename in (
+        (
+            job.semantic_evidence_count,
+            len(judgements),
+            len(judgements),
+            job.latest_semantic_file,
+            job.latest_semantic_sha256,
+            "semantic-qa",
+            "evidence.yaml",
+        ),
+        (
+            job.semantic_revision_count,
+            len(tracked),
+            tracked[-1].revision_number if tracked else 0,
+            job.latest_semantic_revision_file,
+            job.latest_semantic_revision_sha256,
+            "semantic-revision",
+            "revision.yaml",
+        ),
+    ):
+        if count != actual:
+            raise SemanticGateError(f"{job.chunk_id}: inconsistent semantic history")
+        if count:
+            path = base / directory / f"{number:03d}" / filename
+            if pointer != project_relative(path, plan.project_root) or digest is None:
+                raise SemanticGateError(f"{job.chunk_id}: invalid semantic pointer")
+            _verified_text(path, digest, "semantic evidence")
+    if not judgements and not revisions:
+        return
+    acceptance = _standing_acceptance(job, plan.project_root)
+    source = _verified_text(
+        plan.project_root / acceptance.source_file, acceptance.source_sha256, "source"
+    )
+    _verified_text(
+        plan.project_root / acceptance.translation_file,
+        acceptance.translation_sha256,
+        "standing translation",
+    )
+    history: list[SemanticQAEvidence | TranslationSemanticRevisionEvidence] = [
+        *judgements,
+        *revisions,
+    ]
+    for entry in history:
+        if (
+            entry.run_id != plan.run_id
+            or entry.job_id != job.job_id
+            or entry.chunk_id != job.chunk_id
+            or entry.source_file != acceptance.source_file
+            or entry.source_sha256 != acceptance.source_sha256
+        ):
+            raise SemanticGateError(f"{job.chunk_id}: stale semantic lineage")
+    total = len(source_paragraphs(source))
+    standing = (acceptance.translation_file, acceptance.translation_sha256)
+    # Walk back from the hash-verified standing translation. Only judgements
+    # after a revision's trigger can refer to the adopted candidate.
+    transitions: dict[int, tuple[Path, str]] = {}
+    operator_edits: dict[tuple[Path, str], tuple[Path, str]] = {}
+    for revision in reversed(revisions):
+        if revision.adopted:
+            if standing != (revision.translation_file, revision.translation_sha256):
+                raise SemanticGateError(f"{job.chunk_id}: inconsistent revision lineage")
+            previous = (
+                revision.superseded_translation_file,
+                revision.superseded_translation_sha256,
+            )
+            if revision.defect_origin == "operator":
+                operator_edits[standing] = previous
+            standing = previous
+        if revision.superseded_semantic_file and revision.superseded_semantic_sha256:
+            trigger = int(revision.superseded_semantic_file.parent.name)
+            expected = base / "semantic-qa" / f"{trigger:03d}" / "evidence.yaml"
+            if (
+                not 1 <= trigger <= len(judgements)
+                or revision.superseded_semantic_file
+                != project_relative(expected, plan.project_root)
+            ):
+                raise SemanticGateError(f"{job.chunk_id}: invalid revision trigger")
+            if revision.adopted:
+                transitions[trigger] = standing
+            _verified_text(
+                plan.project_root / revision.superseded_semantic_file,
+                revision.superseded_semantic_sha256,
+                "superseded judgement",
+            )
+    expected_translation = (acceptance.translation_file, acceptance.translation_sha256)
+    for evidence in reversed(judgements):
+        expected_translation = transitions.get(evidence.evaluation_number, expected_translation)
+        judged = (evidence.translation_file, evidence.translation_sha256)
+        while expected_translation != judged and expected_translation in operator_edits:
+            expected_translation = operator_edits.pop(expected_translation)
+        if (
+            expected_translation != judged
+            or evidence.context_sha256 != job.context_sha256
+            or evidence.paragraph_count != total
+            or evidence.identity_mode != "marked"
+            or evidence.policy_version != EN_FA_JUDGE_V1.policy_version
+            or any(not 1 <= o.paragraph_index <= total for o in evidence.outcomes)
+        ):
+            raise SemanticGateError(f"{job.chunk_id}: inconsistent judgement lineage")
+    if job.semantic_status in {SemanticGateStatus.PASS, SemanticGateStatus.UNRESOLVED}:
+        current = _current_outcomes(judgements, revisions)
+        if set(current) != set(range(1, total + 1)):
+            raise SemanticGateError(f"{job.chunk_id}: incomplete terminal judgement")
+        passed = all(o.policy_outcome is SemanticVerdict.PASS for o in current.values())
+        if passed != (job.semantic_status is SemanticGateStatus.PASS):
+            raise SemanticGateError(f"{job.chunk_id}: inconsistent terminal judgement")
 
 
 def _job_status(
@@ -777,10 +951,7 @@ def _process_job(
     standing_file = item.standing_file
     standing_sha256 = item.standing_sha256
     total = len(source_paragraphs(item.source_text))
-    current: dict[int, SemanticParagraphOutcome] = {}
-    for evidence in judgements:
-        for outcome in evidence.outcomes:
-            current[outcome.paragraph_index] = outcome
+    current = _current_outcomes(judgements, revisions)
     second_looked = {
         outcome.paragraph_index
         for evidence in judgements
@@ -819,22 +990,25 @@ def _process_job(
             now,
         )
 
-    # First look: judge every paragraph the job has never had a verdict for.
-    missing = tuple(index for index in range(1, total + 1) if index not in current)
-    if missing:
-        outcomes, records = _judge(
-            plan,
-            item,
-            standing_text,
-            judge=judge,
-            indexes=missing,
-            radius=CONTEXT_RADIUS,
-            batch_size=policy.batch_size,
-            look="first",
-            tally=tally,
-            failures=failures,
-        )
-        if outcomes:
+    def judge_first(indexes: tuple[int, ...]) -> None:
+        # Keep the ordinary command's aggregate evidence. Nightly calls publish
+        # each successful batch before asking permission for the next one.
+        size = policy.batch_size if tally.checkpoint_batches else max(1, len(indexes))
+        for start in range(0, len(indexes), size):
+            outcomes, records = _judge(
+                plan,
+                item,
+                standing_text,
+                judge=judge,
+                indexes=indexes[start : start + size],
+                radius=CONTEXT_RADIUS,
+                batch_size=policy.batch_size,
+                look="first",
+                tally=tally,
+                failures=failures,
+            )
+            if not outcomes:
+                continue
             path = _publish_judgement(
                 plan,
                 item,
@@ -848,13 +1022,25 @@ def _process_job(
             )
             for outcome in outcomes:
                 current[outcome.paragraph_index] = outcome
-            record(_job_status(current, unresolved), path)
+                if (
+                    outcome.policy_outcome is SemanticVerdict.INCONCLUSIVE
+                    and outcome.paragraph_index in second_looked
+                ):
+                    unresolved.add(outcome.paragraph_index)
+            record(status(), path)
+
+    def status() -> SemanticGateStatus:
+        if len(current) < total:
+            return SemanticGateStatus.INCONCLUSIVE
+        return _job_status(current, unresolved)
+
+    judge_first(tuple(index for index in range(1, total + 1) if index not in current))
     if len(current) < total:
         return SemanticGateJobRecord(
             job_id=item.job.job_id,
             chunk_id=item.job.chunk_id,
             initial_status=item.job.semantic_status,
-            final_status=_job_status(current, unresolved) if current else None,
+            final_status=status() if current else None,
             judge_calls=tally.judge_calls - record_calls_before,
             second_looks=0,
             revisions_attempted=0,
@@ -1014,41 +1200,13 @@ def _process_job(
                 now,
             )
             progressed = True
-            # Independent re-judge of exactly the revised window against the new candidate.
-            outcomes, records = _judge(
-                plan,
-                item,
-                standing_text,
-                judge=judge,
-                indexes=window.indexes,
-                radius=CONTEXT_RADIUS,
-                batch_size=policy.batch_size,
-                look="first",
-                tally=tally,
-                failures=failures,
-            )
-            if not outcomes:
-                continue
-            path = _publish_judgement(
-                plan,
-                item,
-                standing_file,
-                standing_sha256,
-                outcomes,
-                records,
-                look="first",
-                radius=CONTEXT_RADIUS,
-                now=now,
-            )
-            for outcome in outcomes:
-                current[outcome.paragraph_index] = outcome
-                if (
-                    outcome.policy_outcome is SemanticVerdict.INCONCLUSIVE
-                    and outcome.paragraph_index in second_looked
-                ):
-                    unresolved.add(outcome.paragraph_index)
-            record(_job_status(current, unresolved), path)
-        if not progressed:
+            for index in window.indexes:
+                current.pop(index, None)
+                unresolved.discard(index)
+            judge_first(window.indexes)
+            if len(current) < total:
+                break
+        if not progressed or len(current) < total:
             break
     # Anything still REVISE with no budget, or INCONCLUSIVE after its look, is terminal.
     for index, outcome in current.items():
@@ -1059,7 +1217,7 @@ def _process_job(
             unresolved.add(index)
         if outcome.policy_outcome is SemanticVerdict.INCONCLUSIVE and index in second_looked:
             unresolved.add(index)
-    final = _job_status(current, unresolved)
+    final = status()
     if latest_semantic is not None:
         _update_job(
             plan.run_path,
@@ -1092,9 +1250,10 @@ def execute_semantic_gate(
     reviser: TransportSemanticReviser,
     now: Callable[[], datetime] | None = None,
     dry_run: bool = False,
+    checkpoint_batches: bool = False,
 ) -> SemanticGateResult:
     timestamp = (now or (lambda: datetime.now(UTC)))()
-    tally = _Tally()
+    tally = _Tally(checkpoint_batches=checkpoint_batches)
     records: list[SemanticGateJobRecord] = []
     if not dry_run:
         for item in plan.jobs:

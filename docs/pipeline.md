@@ -1980,6 +1980,35 @@ book-translator run-semantic-gate RUN_ID --provider claude-code
 book-translator run-semantic-gate RUN_ID --job JOB_ID --provider claude-code
 ```
 
+### Nightly semantic checks
+
+Run from the project root with a marked, gate-enabled run and an authenticated
+`codex-cli` session allowed by the book configuration. The command uses the session model.
+
+```bash
+book-translator run-nightly-semantic-gate RUN_ID --dry-run
+book-translator run-nightly-semantic-gate RUN_ID --max-jobs 10
+```
+
+The default limit is ten distinct jobs, processed one at a time. Dry runs inspect the queue
+and evidence without locking, writing or contacting a provider. The live coordinator shares
+the run's `.nightly.lock` with nightly translation. Schedule them separately and avoid manual
+gate or revision commands on the same run during execution.
+
+Requests start only between 22:00 inclusive and 05:00 exclusive in Asia/Tehran. Let an active
+request finish. Each successful batch is published before the next request. Rerun the same
+command to resume, including after an adopted revision awaiting independent judgement.
+A pause may leave batch evidence without a completed gate report. No scheduler checkpoint
+is needed. Unjudged jobs take priority and a failed provider call moves that job behind
+untouched work. Provider failures exit nonzero. Check session readiness before retrying.
+A lock or integrity error also exits nonzero. Inspect lineage before retrying an integrity
+error and preserve all evidence.
+
+Counts cover the entire run, including mechanically ineligible jobs. Judge calls include
+second looks and re-judgements. `next_eligible_job` describes queue order even outside hours.
+`complete` means every job is PASS or UNRESOLVED. UNRESOLVED still blocks release.
+`no_eligible_jobs` means work remains but the gate cannot act on it.
+
 ## Chapter-level Persian literary editing
 
 `run-literary-edit RUN_ID --chapter-id CHAPTER ...` consumes only marked-contract jobs whose

@@ -138,9 +138,9 @@ class ScriptedTransport:
         )
 
 
-def _run(root: Path, *, marked: bool = True, gated: bool = True) -> str:
+def _run(root: Path, *, marked: bool = True, gated: bool = True, chapters: int = 1) -> str:
     root.mkdir(parents=True, exist_ok=True)
-    synthetic_project(root)
+    synthetic_project(root, chapters=chapters)
     snapshot = create_snapshot(plan_snapshot(project_root=root), now=lambda: SNAPSHOT_NOW)
     created = create_run(
         plan_run(
@@ -159,9 +159,9 @@ def _run(root: Path, *, marked: bool = True, gated: bool = True) -> str:
     run_translation_worker(
         created.run_id,
         project_root=root,
-        options=_options(max_jobs=1),
+        options=_options(max_jobs=chapters),
         provider_factory=lambda _job: ScriptedProvider(
-            (MARKED_ANSWER if marked else PLAIN_ANSWER,)
+            (MARKED_ANSWER if marked else PLAIN_ANSWER,) * chapters
         ),
         now=_clock(10),
     )

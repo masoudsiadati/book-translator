@@ -108,12 +108,14 @@ class TransportSemanticJudge:
         model: str | None = None,
         timeout_seconds: int = 600,
         max_output_tokens: int = 8000,
+        before_execute: Callable[[], None] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._provider = provider
         self._model = model
         self._timeout_seconds = timeout_seconds
         self._max_output_tokens = max_output_tokens
+        self._before_execute = before_execute
         self._monotonic = monotonic
 
     @property
@@ -168,6 +170,8 @@ class TransportSemanticJudge:
                 "execution_kind": "semantic_judge",
             },
         )
+        if self._before_execute is not None:
+            self._before_execute()
         started = self._monotonic()
         try:
             result: ProviderResult = self._provider.execute(request)
